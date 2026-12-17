@@ -1,14 +1,251 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use lavalink_rs::model::events::{TrackEnd, TrackEndReason, TrackStart};
+use lavalink_rs::model::track::TrackData;
+use lavalink_rs::model::BoxFuture;
 use lavalink_rs::model::search::SearchEngines;
 use lavalink_rs::prelude::*;
-use serenity::all::{ChannelId, Context as SerenityContext, FullEvent, GuildId};
+use serenity::all::{
+    ButtonStyle, ChannelId, ComponentInteraction, Context as SerenityContext, CreateActionRow,
+    CreateButton, CreateEmbed, CreateEmbedFooter, CreateInteractionResponse,
+    CreateInteractionResponseMessage, CreateMessage, EditMessage, FullEvent, GuildId, Http,
+    Interaction,
+};
 
-use crate::{Context, Data, Error};
+use crate::{AppState, Context, Data, Error, Requester};
+
+const EMBED_COLOR: u32 = 0x2B2D31;
+const EPHEMERAL_LIFETIME: Duration = Duration::from_secs(10);
+
+fn format_time(ms: u64) -> String {
+    let total_seconds = ms / 1000;
+    format!("{:02}:{:02}", total_seconds / 60, total_seconds % 60)
+}
+
+fn player_components(paused: bool) -> Vec<CreateActionRow> {
+    vec![CreateActionRow::Buttons(vec![
+        CreateButton::new("music_prev")
+            .label("⏮")
+            .style(ButtonStyle::Secondary),
+        CreateButton::new("music_pause")
+            .label(if paused { "▶" } else { "⏸" })
+            .style(if paused {
+                ButtonStyle::Primary
+            } else {
+                ButtonStyle::Secondary
+            }),
+        CreateButton::new("music_skip")
+            .label("⏭")
+            .style(ButtonStyle::Secondary),
+        CreateButton::new("music_stop")
+            .label("⏹")
+            .style(ButtonStyle::Secondary),
+        CreateButton::new("music_queue")
+            .label("Cola")
+            .style(ButtonStyle::Secondary),
+    ])]
+}
+
+fn build_embed(
+    track: &TrackData,
+    position_ms: u64,
+    queue_len: usize,
+    requester: Option<&Requester>,
+) -> CreateEmbed {
+    let info = &track.info;
+    let title = info.title.replace('[', "\\[").replace(']', "\\]");
+    let title_part = match info.uri.as_deref().filter(|uri| !uri.is_empty()) {
+        Some(uri) => format!("**[{title}]({uri})**"),
+        None => format!("**{title}**"),
+    };
+
+    let description = format!(
+        "{title_part}\n{} · `{} / {}`",
+        info.author,
+        format_time(position_ms),
+        format_time(info.length)
+    );
+
+    let user = requester
+        .map(|(_, name)| name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "Desconocido".to_string());
+
+    let mut embed = CreateEmbed::new()
+        .color(EMBED_COLOR)
+        .description(description)
+        .footer(CreateEmbedFooter::new(format!(
+            "Pedido por {user} · {queue_len} en cola"
+        )));
+
+    if let Some(artwork) = info.artwork_url.as_deref().filter(|url| !url.is_empty()) {
+        embed = embed.thumbnail(artwork);
+    }
+
+    embed
+}
+
+async fn edit_or_send_embed(
+    http: &Http,
+    state: &AppState,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    embed: CreateEmbed,
+    components: Vec<CreateActionRow>,
+    move_to_bottom: bool,
+) -> Result<(), Error> {
+    if !move_to_bottom {
+        let existing = state
+            .player_messages
+            .lock()
+            .unwrap()
+            .get(&guild_id)
+            .copied();
+
+        if let Some((stored_channel_id, message_id)) = existing {
+            let edited = stored_channel_id
+                .edit_message(
+                    http,
+                    message_id,
+                    EditMessage::new()
+                        .content("")
+                        .embed(embed.clone())
+                        .components(components.clone()),
+                )
+                .await;
+
+            if edited.is_ok() {
+                return Ok(());
+            }
+        }
+    }
+
+    // The panel must always stay at the bottom of the chat: remove the old
+    // player message (if any) and send a fresh one at the end of the channel.
+    let old_message = state.player_messages.lock().unwrap().remove(&guild_id);
+    if let Some((old_channel_id, old_message_id)) = old_message {
+        let _ = old_channel_id.delete_message(http, old_message_id).await;
+    }
+
+    let message = channel_id
+        .send_message(
+            http,
+            CreateMessage::new().embed(embed).components(components),
+        )
+        .await?;
+
+    state
+        .player_messages
+        .lock()
+        .unwrap()
+        .insert(guild_id, (channel_id, message.id));
+
+    Ok(())
+}
+
+async fn refresh_player_message(
+    http: &Http,
+    state: &AppState,
+    lavalink: &LavalinkClient,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    fallback_requester: Option<Requester>,
+    move_to_bottom: bool,
+) -> Result<(), Error> {
+    let Some(player_context) = lavalink.get_player_context(guild_id) else {
+        return Ok(());
+    };
+
+    let player = player_context.get_player().await?;
+    let Some(track) = player.track.clone() else {
+        return Ok(());
+    };
+
+    let queue_len = player_context.get_queue().get_count().await.unwrap_or(0);
+    let requester = state
+        .current_requester
+        .lock()
+        .unwrap()
+        .get(&guild_id)
+        .cloned()
+        .or(fallback_requester);
+
+    let embed = build_embed(&track, player.state.position, queue_len, requester.as_ref());
+    let components = player_components(player.paused);
+
+    edit_or_send_embed(
+        http,
+        state,
+        guild_id,
+        channel_id,
+        embed,
+        components,
+        move_to_bottom,
+    )
+    .await
+}
+
+async fn finalize_player_message(
+    http: &Http,
+    state: &AppState,
+    guild_id: GuildId,
+) -> Result<(), Error> {
+    let existing = state
+        .player_messages
+        .lock()
+        .unwrap()
+        .get(&guild_id)
+        .copied();
+
+    if let Some((channel_id, message_id)) = existing {
+        let _ = channel_id
+            .edit_message(
+                http,
+                message_id,
+                EditMessage::new()
+                    .content("Reproducción finalizada")
+                    .embeds(vec![])
+                    .components(vec![]),
+            )
+            .await;
+    }
+
+    Ok(())
+}
+
+fn reset_guild_playback_state(state: &AppState, guild_id: GuildId) {
+    state.requesters.lock().unwrap().remove(&guild_id);
+    state.current_requester.lock().unwrap().remove(&guild_id);
+    state.current_tracks.lock().unwrap().remove(&guild_id);
+    state.history.lock().unwrap().remove(&guild_id);
+}
+
+async fn stop_playback(
+    ctx: &SerenityContext,
+    data: &Data,
+    guild_id: GuildId,
+) -> Result<(), Error> {
+    let manager = songbird::get(ctx)
+        .await
+        .ok_or("Songbird no está inicializado.")?;
+
+    data.lavalink.delete_player(guild_id).await?;
+    if manager.get(guild_id).is_some() {
+        manager.remove(guild_id).await?;
+    }
+
+    reset_guild_playback_state(&data.state, guild_id);
+    Ok(())
+}
 
 async fn enqueue_track(
     serenity_ctx: &SerenityContext,
     lavalink: &LavalinkClient,
+    state: &AppState,
     guild_id: GuildId,
     channel_id: ChannelId,
+    requester: Requester,
     query: &str,
 ) -> Result<String, Error> {
     let manager = songbird::get(serenity_ctx)
@@ -27,7 +264,7 @@ async fn enqueue_track(
     let search = if query.starts_with("http://") || query.starts_with("https://") {
         query.to_string()
     } else {
-        SearchEngines::SoundCloud.to_query(query)?
+        SearchEngines::YouTube.to_query(query)?
     };
 
     let loaded = lavalink.load_tracks(guild_id, &search).await?;
@@ -41,13 +278,433 @@ async fn enqueue_track(
 
     let title = format!("{} - {}", track.info.author, track.info.title);
     let is_playing = player.get_player().await?.track.is_some();
+
+    state
+        .requesters
+        .lock()
+        .unwrap()
+        .entry(guild_id)
+        .or_default()
+        .push_back(requester.clone());
+
     if is_playing {
         player.queue(track)?;
         Ok(format!("🎵 Añadido a la cola: **{title}**"))
     } else {
+        state
+            .current_requester
+            .lock()
+            .unwrap()
+            .insert(guild_id, requester);
         player.play(&track).await?;
         Ok(format!("🎵 Reproduciendo: **{title}**"))
     }
+}
+
+pub fn on_track_start(
+    client: LavalinkClient,
+    _session_id: String,
+    event: &TrackStart,
+) -> BoxFuture<'_, ()> {
+    let event = event.clone();
+
+    Box::pin(async move {
+        let Ok(state) = client.data::<AppState>() else {
+            return;
+        };
+
+        let guild_id = GuildId::new(event.guild_id.0);
+
+        let previous_track = {
+            let mut current = state.current_tracks.lock().unwrap();
+            current.insert(guild_id, event.track.clone())
+        };
+
+        if let Some(previous) = previous_track {
+            let previous_requester = state
+                .current_requester
+                .lock()
+                .unwrap()
+                .get(&guild_id)
+                .cloned();
+
+            if let Some(requester) = previous_requester {
+                state
+                    .history
+                    .lock()
+                    .unwrap()
+                    .entry(guild_id)
+                    .or_default()
+                    .push((previous, requester));
+            }
+        }
+
+        let next_requester = {
+            let mut requesters = state.requesters.lock().unwrap();
+            match requesters.get_mut(&guild_id) {
+                Some(queue) => queue.pop_front(),
+                None => None,
+            }
+        };
+
+        if let Some(requester) = next_requester {
+            state
+                .current_requester
+                .lock()
+                .unwrap()
+                .insert(guild_id, requester);
+        }
+
+        let requester = state
+            .current_requester
+            .lock()
+            .unwrap()
+            .get(&guild_id)
+            .cloned();
+
+        let queue_len = if let Some(player) = client.get_player_context(guild_id) {
+            player.get_queue().get_count().await.unwrap_or(0)
+        } else {
+            0
+        };
+
+        let existing_channel = state
+            .player_messages
+            .lock()
+            .unwrap()
+            .get(&guild_id)
+            .map(|(channel_id, _)| *channel_id);
+
+        let Some(channel_id) = existing_channel else {
+            return;
+        };
+        let Some(http) = state.http.get() else {
+            return;
+        };
+
+        let embed = build_embed(&event.track, 0, queue_len, requester.as_ref());
+        let components = player_components(false);
+
+        // Track changes move the player panel to the bottom of the chat.
+        let _ = edit_or_send_embed(
+            http,
+            &state,
+            guild_id,
+            channel_id,
+            embed,
+            components,
+            true,
+        )
+        .await;
+    })
+}
+
+pub fn on_track_end(
+    client: LavalinkClient,
+    _session_id: String,
+    event: &TrackEnd,
+) -> BoxFuture<'_, ()> {
+    let event = event.clone();
+
+    Box::pin(async move {
+        let Ok(state) = client.data::<AppState>() else {
+            return;
+        };
+
+        let guild_id = GuildId::new(event.guild_id.0);
+
+        if matches!(event.reason, TrackEndReason::Stopped) {
+            if let Some(player) = client.get_player_context(guild_id) {
+                let count = player.get_queue().get_count().await.unwrap_or(0);
+                if count == 0 {
+                    reset_guild_playback_state(&state, guild_id);
+                    if let Some(http) = state.http.get() {
+                        let _ = finalize_player_message(http, &state, guild_id).await;
+                    }
+                }
+            }
+            return;
+        }
+
+        let continues = matches!(
+            event.reason,
+            TrackEndReason::Finished | TrackEndReason::LoadFailed
+        );
+        if !continues {
+            return;
+        }
+
+        // Give lavalink-rs time to start the next queued track before deciding
+        // that playback has finished.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let Some(player) = client.get_player_context(guild_id) else {
+            return;
+        };
+
+        let player_data = player.get_player().await;
+        let queue_len = player.get_queue().get_count().await.unwrap_or(0);
+        let no_track = player_data
+            .as_ref()
+            .map(|p| p.track.is_none())
+            .unwrap_or(true);
+
+        if no_track && queue_len == 0 {
+            reset_guild_playback_state(&state, guild_id);
+            if let Some(http) = state.http.get() {
+                let _ = finalize_player_message(http, &state, guild_id).await;
+            }
+        }
+    })
+}
+
+async fn queue_content(lavalink: &LavalinkClient, guild_id: GuildId) -> String {
+    let Some(player) = lavalink.get_player_context(guild_id) else {
+        return "No hay reproducción activa.".to_string();
+    };
+
+    let queue = match player.get_queue().get_queue().await {
+        Ok(queue) => queue,
+        Err(_) => return "No se pudo obtener la cola.".to_string(),
+    };
+
+    if queue.is_empty() {
+        return "La cola está vacía.".to_string();
+    }
+
+    let mut lines = vec!["Próximas canciones:".to_string()];
+    for (index, item) in queue.iter().take(10).enumerate() {
+        let info = &item.track.info;
+        let title: String = info.title.chars().take(80).collect();
+        let author: String = info.author.chars().take(40).collect();
+        lines.push(format!("{}. **{}** — {}", index + 1, title, author));
+    }
+
+    if queue.len() > 10 {
+        lines.push(format!("… y {} más.", queue.len() - 10));
+    }
+
+    lines.join("\n")
+}
+
+async fn respond_ephemeral(
+    component: &ComponentInteraction,
+    http: &Arc<Http>,
+    content: impl Into<String>,
+) {
+    let sent = component
+        .create_response(
+            http.as_ref(),
+            CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .content(content)
+                    .ephemeral(true),
+            ),
+        )
+        .await;
+
+    if sent.is_ok() {
+        let http = Arc::clone(http);
+        let token = component.token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(EPHEMERAL_LIFETIME).await;
+            let _ = http.delete_original_interaction_response(&token).await;
+        });
+    }
+}
+
+pub async fn send_ephemeral_autodelete(
+    ctx: Context<'_>,
+    content: impl Into<String>,
+) -> Result<(), Error> {
+    let was_deferred = match ctx {
+        poise::Context::Application(app) => app
+            .has_sent_initial_response
+            .load(std::sync::atomic::Ordering::SeqCst),
+        poise::Context::Prefix(_) => false,
+    };
+
+    let handle = ctx
+        .send(
+            poise::CreateReply::default()
+                .content(content)
+                .ephemeral(true),
+        )
+        .await?;
+
+    let http = ctx.serenity_context().http.clone();
+    match ctx {
+        poise::Context::Application(app) => {
+            let token = app.interaction.token.clone();
+            if was_deferred {
+                if let Ok(message) = handle.into_message().await {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(EPHEMERAL_LIFETIME).await;
+                        let _ = http.delete_followup_message(&token, message.id).await;
+                    });
+                }
+            } else {
+                tokio::spawn(async move {
+                    tokio::time::sleep(EPHEMERAL_LIFETIME).await;
+                    let _ = http.delete_original_interaction_response(&token).await;
+                });
+            }
+        }
+        poise::Context::Prefix(_) => {
+            if let Ok(message) = handle.into_message().await {
+                let channel_id = message.channel_id;
+                let message_id = message.id;
+                tokio::spawn(async move {
+                    tokio::time::sleep(EPHEMERAL_LIFETIME).await;
+                    let _ = http.delete_message(channel_id, message_id, None).await;
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_component_interaction(
+    ctx: &SerenityContext,
+    component: &ComponentInteraction,
+    data: &Data,
+) -> Result<(), Error> {
+    let custom_id = component.data.custom_id.as_str();
+    if !custom_id.starts_with("music_") {
+        return Ok(());
+    }
+
+    let Some(guild_id) = component.guild_id else {
+        respond_ephemeral(component, &ctx.http, "Solo disponible en servidores.").await;
+        return Ok(());
+    };
+
+    if custom_id == "music_queue" {
+        let content = queue_content(&data.lavalink, guild_id).await;
+        respond_ephemeral(component, &ctx.http, content).await;
+        return Ok(());
+    }
+
+    let bot_id = ctx.cache.current_user().id;
+    let voice_channels = ctx.cache.guild(guild_id).map(|guild| {
+        let user_channel = guild
+            .voice_states
+            .get(&component.user.id)
+            .and_then(|state| state.channel_id);
+        let bot_channel = guild
+            .voice_states
+            .get(&bot_id)
+            .and_then(|state| state.channel_id);
+        (user_channel, bot_channel)
+    });
+
+    let Some((user_channel, bot_channel)) = voice_channels else {
+        respond_ephemeral(
+            component,
+            &ctx.http,
+            "No se pudo verificar el canal de voz.",
+        )
+        .await;
+        return Ok(());
+    };
+
+    if user_channel.is_none() {
+        respond_ephemeral(component, &ctx.http, "Debes estar en un canal de voz.").await;
+        return Ok(());
+    }
+
+    if bot_channel.is_none() || user_channel != bot_channel {
+        respond_ephemeral(
+            component,
+            &ctx.http,
+            "Debes estar en el mismo canal de voz que el bot.",
+        )
+        .await;
+        return Ok(());
+    }
+
+    let Some(player) = data.lavalink.get_player_context(guild_id) else {
+        respond_ephemeral(component, &ctx.http, "No hay reproducción activa.").await;
+        return Ok(());
+    };
+
+    component
+        .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+        .await?;
+
+    let result: Result<(), Error> = match custom_id {
+        "music_pause" => {
+            let player_data = player.get_player().await?;
+            player.set_pause(!player_data.paused).await?;
+            refresh_player_message(
+                &ctx.http,
+                &data.state,
+                &data.lavalink,
+                guild_id,
+                component.channel_id,
+                Some((
+                    component.user.id,
+                    component.user.display_name().to_string(),
+                )),
+                false,
+            )
+            .await
+        }
+        "music_skip" => {
+            let queue_len = player.get_queue().get_count().await.unwrap_or(0);
+            player.skip()?;
+            if queue_len == 0 {
+                reset_guild_playback_state(&data.state, guild_id);
+                finalize_player_message(&ctx.http, &data.state, guild_id).await?;
+            }
+            Ok(())
+        }
+        "music_prev" => {
+            let previous = data
+                .state
+                .history
+                .lock()
+                .unwrap()
+                .get_mut(&guild_id)
+                .and_then(|history| history.pop());
+
+            if let Some((track, _requester)) = previous {
+                player.play_now(&track).await?;
+            } else {
+                let player_data = player.get_player().await?;
+                if player_data.track.is_some() {
+                    player.set_position(Duration::from_millis(0)).await?;
+                    refresh_player_message(
+                        &ctx.http,
+                        &data.state,
+                        &data.lavalink,
+                        guild_id,
+                        component.channel_id,
+                        Some((
+                            component.user.id,
+                            component.user.display_name().to_string(),
+                        )),
+                        false,
+                    )
+                    .await?;
+                }
+            }
+            Ok(())
+        }
+        "music_stop" => {
+            stop_playback(ctx, data, guild_id).await?;
+            finalize_player_message(&ctx.http, &data.state, guild_id).await?;
+            Ok(())
+        }
+        _ => Ok(()),
+    };
+
+    if let Err(error) = result {
+        eprintln!("Error en interacción musical: {error}");
+    }
+
+    Ok(())
 }
 
 pub async fn handle_message_event(
@@ -55,6 +712,13 @@ pub async fn handle_message_event(
     event: &FullEvent,
     data: &Data,
 ) -> Result<(), Error> {
+    if let FullEvent::InteractionCreate { interaction } = event {
+        if let Interaction::Component(component) = interaction {
+            handle_component_interaction(ctx, component, data).await?;
+        }
+        return Ok(());
+    }
+
     let FullEvent::Message { new_message } = event else {
         return Ok(());
     };
@@ -102,9 +766,34 @@ pub async fn handle_message_event(
         return Ok(());
     }
 
-    match enqueue_track(ctx, &data.lavalink, guild_id, channel_id, query).await {
-        Ok(msg) => {
-            let _ = new_message.reply(&ctx.http, msg).await;
+    match enqueue_track(
+        ctx,
+        &data.lavalink,
+        &data.state,
+        guild_id,
+        channel_id,
+        (
+            new_message.author.id,
+            new_message.author.display_name().to_string(),
+        ),
+        query,
+    )
+    .await
+    {
+        Ok(_) => {
+            let _ = refresh_player_message(
+                &ctx.http,
+                &data.state,
+                &data.lavalink,
+                guild_id,
+                new_message.channel_id,
+                Some((
+                    new_message.author.id,
+                    new_message.author.display_name().to_string(),
+                )),
+                true,
+            )
+            .await;
         }
         Err(e) => {
             let _ = new_message.reply(&ctx.http, format!("❌ {e}")).await;
@@ -114,14 +803,14 @@ pub async fn handle_message_event(
     Ok(())
 }
 
-#[poise::command(slash_command, prefix_command, guild_only)]
+#[poise::command(slash_command, guild_only)]
 pub async fn play(
     ctx: Context<'_>,
     #[description = "URL o búsqueda (nombre y artista)"]
     #[rest]
     query: String,
 ) -> Result<(), Error> {
-    ctx.defer().await?;
+    ctx.defer_ephemeral().await?;
 
     let (guild_id, channel_id) = {
         let guild = ctx
@@ -135,37 +824,57 @@ pub async fn play(
         (guild.id, channel_id)
     };
 
+    let requester = (
+        ctx.author().id,
+        ctx.author().display_name().to_string(),
+    );
+
     let msg = enqueue_track(
         ctx.serenity_context(),
         &ctx.data().lavalink,
+        &ctx.data().state,
         guild_id,
         channel_id,
+        requester.clone(),
         &query,
     )
     .await?;
 
-    ctx.say(msg).await?;
+    refresh_player_message(
+        &ctx.serenity_context().http,
+        &ctx.data().state,
+        &ctx.data().lavalink,
+        guild_id,
+        ctx.channel_id(),
+        Some(requester),
+        true,
+    )
+    .await?;
+
+    send_ephemeral_autodelete(ctx, msg).await?;
     Ok(())
 }
 
-#[poise::command(slash_command, prefix_command, guild_only)]
+#[poise::command(slash_command, guild_only)]
 pub async fn stop(ctx: Context<'_>) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
     let guild_id = ctx.guild_id().ok_or("Este comando solo funciona en servidores.")?;
-    let manager = songbird::get(ctx.serenity_context())
-        .await
-        .ok_or("Songbird no está inicializado.")?;
 
-    ctx.data().lavalink.delete_player(guild_id).await?;
-    if manager.get(guild_id).is_some() {
-        manager.remove(guild_id).await?;
-    }
+    stop_playback(ctx.serenity_context(), ctx.data(), guild_id).await?;
+    finalize_player_message(
+        &ctx.serenity_context().http,
+        &ctx.data().state,
+        guild_id,
+    )
+    .await?;
 
-    ctx.say("⏹️ Reproducción detenida y desconectado.").await?;
+    send_ephemeral_autodelete(ctx, "⏹️ Reproducción detenida y desconectado.").await?;
     Ok(())
 }
 
-#[poise::command(slash_command, prefix_command, guild_only)]
+#[poise::command(slash_command, guild_only)]
 pub async fn pause(ctx: Context<'_>) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
     let guild_id = ctx.guild_id().ok_or("Este comando solo funciona en servidores.")?;
     let player = ctx
         .data()
@@ -174,12 +883,24 @@ pub async fn pause(ctx: Context<'_>) -> Result<(), Error> {
         .ok_or("No hay reproducción activa.")?;
 
     player.set_pause(true).await?;
-    ctx.say("⏸️ Pausado.").await?;
+    refresh_player_message(
+        &ctx.serenity_context().http,
+        &ctx.data().state,
+        &ctx.data().lavalink,
+        guild_id,
+        ctx.channel_id(),
+        Some((ctx.author().id, ctx.author().display_name().to_string())),
+        false,
+    )
+    .await?;
+
+    send_ephemeral_autodelete(ctx, "⏸️ Pausado.").await?;
     Ok(())
 }
 
-#[poise::command(slash_command, prefix_command, guild_only)]
+#[poise::command(slash_command, guild_only)]
 pub async fn resume(ctx: Context<'_>) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
     let guild_id = ctx.guild_id().ok_or("Este comando solo funciona en servidores.")?;
     let player = ctx
         .data()
@@ -188,12 +909,24 @@ pub async fn resume(ctx: Context<'_>) -> Result<(), Error> {
         .ok_or("No hay reproducción activa.")?;
 
     player.set_pause(false).await?;
-    ctx.say("▶️ Reanudado.").await?;
+    refresh_player_message(
+        &ctx.serenity_context().http,
+        &ctx.data().state,
+        &ctx.data().lavalink,
+        guild_id,
+        ctx.channel_id(),
+        Some((ctx.author().id, ctx.author().display_name().to_string())),
+        false,
+    )
+    .await?;
+
+    send_ephemeral_autodelete(ctx, "▶️ Reanudado.").await?;
     Ok(())
 }
 
-#[poise::command(slash_command, prefix_command, guild_only)]
+#[poise::command(slash_command, guild_only)]
 pub async fn skip(ctx: Context<'_>) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
     let guild_id = ctx.guild_id().ok_or("Este comando solo funciona en servidores.")?;
     let player = ctx
         .data()
@@ -202,6 +935,6 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), Error> {
         .ok_or("No hay reproducción activa.")?;
 
     player.skip()?;
-    ctx.say("⏭️ Canción saltada.").await?;
+    send_ephemeral_autodelete(ctx, "⏭️ Canción saltada.").await?;
     Ok(())
 }

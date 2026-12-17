@@ -1,16 +1,45 @@
 mod music;
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
+
 use lavalink_rs::{
     client::LavalinkClient,
-    model::events::Events,
+    model::{events::Events, track::TrackData},
     node::NodeBuilder,
     prelude::*,
 };
+use serenity::all::{ChannelId, GuildId, Http, MessageId, UserId};
 use serenity::prelude::*;
 use songbird::SerenityInit;
 
+pub type Requester = (UserId, String);
+
+pub struct AppState {
+    pub player_messages: Mutex<HashMap<GuildId, (ChannelId, MessageId)>>,
+    pub requesters: Mutex<HashMap<GuildId, VecDeque<Requester>>>,
+    pub current_requester: Mutex<HashMap<GuildId, Requester>>,
+    pub current_tracks: Mutex<HashMap<GuildId, TrackData>>,
+    pub history: Mutex<HashMap<GuildId, Vec<(TrackData, Requester)>>>,
+    pub http: OnceLock<Arc<Http>>,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        Self {
+            player_messages: Mutex::new(HashMap::new()),
+            requesters: Mutex::new(HashMap::new()),
+            current_requester: Mutex::new(HashMap::new()),
+            current_tracks: Mutex::new(HashMap::new()),
+            history: Mutex::new(HashMap::new()),
+            http: OnceLock::new(),
+        }
+    }
+}
+
 pub struct Data {
     pub lavalink: LavalinkClient,
+    pub state: Arc<AppState>,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -18,7 +47,7 @@ pub type Context<'a> = poise::Context<'a, Data, Error>;
 
 async fn on_error(error: poise::FrameworkError<'_, Data, Error>) {
     if let poise::FrameworkError::Command { error, ctx, .. } = error {
-        let _ = ctx.say(format!("❌ {error}")).await;
+        let _ = music::commands::send_ephemeral_autodelete(ctx, format!("❌ {error}")).await;
     } else if let Err(e) = poise::builtins::on_error(error).await {
         eprintln!("Error en framework: {e}");
     }
@@ -43,10 +72,6 @@ async fn main() {
             event_handler: |ctx, event, _framework, data| {
                 Box::pin(music::commands::handle_message_event(ctx, event, data))
             },
-            prefix_options: poise::PrefixFrameworkOptions {
-                prefix: Some("!".into()),
-                ..Default::default()
-            },
             ..Default::default()
         })
         .setup(|ctx, ready, framework| {
@@ -57,6 +82,15 @@ async fn main() {
                 let host = std::env::var("LAVALINK_HOST").unwrap_or_else(|_| "127.0.0.1:2333".into());
                 let password = std::env::var("LAVALINK_PASSWORD").unwrap_or_else(|_| "youshallnotpass".into());
 
+                let state = Arc::new(AppState::new());
+                let _ = state.http.set(ctx.http.clone());
+
+                let events = Events {
+                    track_start: Some(music::commands::on_track_start),
+                    track_end: Some(music::commands::on_track_end),
+                    ..Default::default()
+                };
+
                 let node = NodeBuilder {
                     hostname: host,
                     password,
@@ -64,14 +98,15 @@ async fn main() {
                     ..Default::default()
                 };
 
-                let lavalink = LavalinkClient::new(
-                    Events::default(),
+                let lavalink = LavalinkClient::new_with_data(
+                    events,
                     vec![node],
                     NodeDistributionStrategy::round_robin(),
+                    state.clone(),
                 )
                 .await;
 
-                Ok(Data { lavalink })
+                Ok(Data { lavalink, state })
             })
         })
         .build();
