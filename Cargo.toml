@@ -1,0 +1,16 @@
+[package]
+name = "britannia"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "rustls_backend", "model", "voice"] }
+poise = "0.6"
+songbird = { version = "0.6", features = ["builtin-queue"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+symphonia = { version = "0.5", features = ["all"] }
+
+[profile.dev.package.audiopus_sys]
+opt-level = 2
+
