@@ -1,10 +1,16 @@
 mod music;
 
+use lavalink_rs::{
+    client::LavalinkClient,
+    model::events::Events,
+    node::NodeBuilder,
+    prelude::*,
+};
 use serenity::prelude::*;
 use songbird::SerenityInit;
 
 pub struct Data {
-    pub http: reqwest::Client,
+    pub lavalink: LavalinkClient,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -47,11 +53,25 @@ async fn main() {
             Box::pin(async move {
                 println!("Conectado como {}", ready.user.name);
                 poise::builtins::register_globally(ctx, &framework.options().commands).await?;
-                let http = reqwest::Client::builder()
-                    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
-                Ok(Data { http })
+
+                let host = std::env::var("LAVALINK_HOST").unwrap_or_else(|_| "127.0.0.1:2333".into());
+                let password = std::env::var("LAVALINK_PASSWORD").unwrap_or_else(|_| "youshallnotpass".into());
+
+                let node = NodeBuilder {
+                    hostname: host,
+                    password,
+                    user_id: ready.user.id.into(),
+                    ..Default::default()
+                };
+
+                let lavalink = LavalinkClient::new(
+                    Events::default(),
+                    vec![node],
+                    NodeDistributionStrategy::round_robin(),
+                )
+                .await;
+
+                Ok(Data { lavalink })
             })
         })
         .build();
