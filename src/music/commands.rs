@@ -27,7 +27,8 @@ async fn enqueue_track(
     let search = if query.starts_with("http://") || query.starts_with("https://") {
         query.to_string()
     } else {
-        SearchEngines::SoundCloud.to_query(query)?
+        SearchEngines::YouTube.to_query(query)?
+
     };
 
     let loaded = lavalink.load_tracks(guild_id, &search).await?;
