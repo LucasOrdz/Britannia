@@ -2,6 +2,7 @@ mod music;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use lavalink_rs::{
     client::LavalinkClient,
@@ -11,7 +12,17 @@ use lavalink_rs::{
 };
 use serenity::all::{ChannelId, GuildId, Http, MessageId, UserId};
 use serenity::prelude::*;
-use songbird::SerenityInit;
+use songbird::{SerenityInit, Songbird};
+
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 180;
+
+fn parse_idle_timeout() -> Duration {
+    let secs = std::env::var("IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
 
 pub type Requester = (UserId, String);
 
@@ -22,6 +33,9 @@ pub struct AppState {
     pub current_tracks: Mutex<HashMap<GuildId, TrackData>>,
     pub history: Mutex<HashMap<GuildId, Vec<(TrackData, Requester)>>>,
     pub http: OnceLock<Arc<Http>>,
+    pub songbird: OnceLock<Arc<Songbird>>,
+    pub idle_tasks: Mutex<HashMap<GuildId, tokio::task::JoinHandle<()>>>,
+    pub idle_timeout: Duration,
     pub player_message_lock: tokio::sync::Mutex<()>,
 }
 
@@ -34,6 +48,9 @@ impl AppState {
             current_tracks: Mutex::new(HashMap::new()),
             history: Mutex::new(HashMap::new()),
             http: OnceLock::new(),
+            songbird: OnceLock::new(),
+            idle_tasks: Mutex::new(HashMap::new()),
+            idle_timeout: parse_idle_timeout(),
             player_message_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -88,6 +105,9 @@ async fn main() {
 
                 let state = Arc::new(AppState::new());
                 let _ = state.http.set(ctx.http.clone());
+                if let Some(sb) = songbird::get(ctx).await {
+                    let _ = state.songbird.set(sb);
+                }
 
                 let events = Events {
                     ready: Some(music::commands::on_ready),

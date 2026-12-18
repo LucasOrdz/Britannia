@@ -9,7 +9,7 @@ use serenity::all::{
     ButtonStyle, ChannelId, ComponentInteraction, Context as SerenityContext, CreateActionRow,
     CreateButton, CreateEmbed, CreateEmbedFooter, CreateInteractionResponse,
     CreateInteractionResponseMessage, CreateMessage, EditMessage, FullEvent, GuildId, Http,
-    Interaction,
+    Interaction, VoiceState,
 };
 
 use crate::{AppState, Context, Data, Error, Requester};
@@ -189,10 +189,11 @@ async fn refresh_player_message(
     .await
 }
 
-async fn finalize_player_message(
+async fn finalize_player_message_with_text(
     http: &Http,
     state: &AppState,
     guild_id: GuildId,
+    text: &str,
 ) -> Result<(), Error> {
     let existing = state
         .player_messages
@@ -207,7 +208,7 @@ async fn finalize_player_message(
                 http,
                 message_id,
                 EditMessage::new()
-                    .content("Reproducción finalizada")
+                    .content(text)
                     .embeds(vec![])
                     .components(vec![]),
             )
@@ -215,6 +216,72 @@ async fn finalize_player_message(
     }
 
     Ok(())
+}
+
+async fn finalize_player_message(
+    http: &Http,
+    state: &AppState,
+    guild_id: GuildId,
+) -> Result<(), Error> {
+    finalize_player_message_with_text(http, state, guild_id, "Reproducción finalizada").await
+}
+
+fn cancel_idle_disconnect(state: &AppState, guild_id: GuildId) {
+    if let Some(handle) = state.idle_tasks.lock().unwrap().remove(&guild_id) {
+        handle.abort();
+    }
+}
+
+fn schedule_idle_disconnect(
+    state: Arc<AppState>,
+    lavalink: LavalinkClient,
+    guild_id: GuildId,
+) {
+    if state.idle_timeout.is_zero() {
+        return;
+    }
+
+    let mut tasks = state.idle_tasks.lock().unwrap();
+    if tasks.contains_key(&guild_id) {
+        return;
+    }
+
+    let timeout = state.idle_timeout;
+    let state_for_task = Arc::clone(&state);
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(timeout).await;
+
+        // If the task was already cancelled/removed, do not disconnect.
+        if state_for_task
+            .idle_tasks
+            .lock()
+            .unwrap()
+            .remove(&guild_id)
+            .is_none()
+        {
+            return;
+        }
+
+        let _ = lavalink.delete_player(guild_id).await;
+        if let Some(manager) = state_for_task.songbird.get() {
+            if manager.get(guild_id).is_some() {
+                let _ = manager.remove(guild_id).await;
+            }
+        }
+
+        reset_guild_playback_state(&state_for_task, guild_id);
+        if let Some(http) = state_for_task.http.get() {
+            let _ = finalize_player_message_with_text(
+                http,
+                &state_for_task,
+                guild_id,
+                "Desconectado por inactividad",
+            )
+            .await;
+        }
+    });
+
+    tasks.insert(guild_id, handle);
 }
 
 fn reset_guild_playback_state(state: &AppState, guild_id: GuildId) {
@@ -229,6 +296,8 @@ async fn stop_playback(
     data: &Data,
     guild_id: GuildId,
 ) -> Result<(), Error> {
+    cancel_idle_disconnect(&data.state, guild_id);
+
     let manager = songbird::get(ctx)
         .await
         .ok_or("Songbird no está inicializado.")?;
@@ -254,6 +323,8 @@ async fn enqueue_track(
     let manager = songbird::get(serenity_ctx)
         .await
         .ok_or("Songbird no está inicializado.")?;
+
+    cancel_idle_disconnect(state, guild_id);
 
     if lavalink.get_player_context(guild_id).is_none() {
         let (connection_info, _) = manager.join_gateway(guild_id, channel_id).await?;
@@ -334,6 +405,7 @@ pub fn on_track_start(
         };
 
         let guild_id = GuildId::new(event.guild_id.0);
+        cancel_idle_disconnect(&state, guild_id);
 
         let previous_track = {
             let mut current = state.current_tracks.lock().unwrap();
@@ -436,6 +508,7 @@ pub fn on_track_exception(
             return;
         };
         let guild_id = GuildId::new(event.guild_id.0);
+        cancel_idle_disconnect(&state, guild_id);
         let channel_id = state
             .player_messages
             .lock()
@@ -480,6 +553,7 @@ pub fn on_track_end(
         };
 
         let guild_id = GuildId::new(event.guild_id.0);
+        cancel_idle_disconnect(&state, guild_id);
 
         if matches!(event.reason, TrackEndReason::Stopped) {
             if let Some(player) = client.get_player_context(guild_id) {
@@ -489,6 +563,7 @@ pub fn on_track_end(
                     if let Some(http) = state.http.get() {
                         let _ = finalize_player_message(http, &state, guild_id).await;
                     }
+                    schedule_idle_disconnect(Arc::clone(&state), client.clone(), guild_id);
                 }
             }
             return;
@@ -522,6 +597,7 @@ pub fn on_track_end(
             if let Some(http) = state.http.get() {
                 let _ = finalize_player_message(http, &state, guild_id).await;
             }
+            schedule_idle_disconnect(Arc::clone(&state), client.clone(), guild_id);
         }
     })
 }
@@ -725,6 +801,11 @@ async fn handle_component_interaction(
             if queue_len == 0 {
                 reset_guild_playback_state(&data.state, guild_id);
                 finalize_player_message(&ctx.http, &data.state, guild_id).await?;
+                schedule_idle_disconnect(
+                    Arc::clone(&data.state),
+                    data.lavalink.clone(),
+                    guild_id,
+                );
             }
             Ok(())
         }
@@ -775,11 +856,90 @@ async fn handle_component_interaction(
     Ok(())
 }
 
+async fn handle_voice_state_update(
+    ctx: &SerenityContext,
+    old: Option<&VoiceState>,
+    new: &VoiceState,
+    data: &Data,
+) {
+    let Some(guild_id) = new.guild_id.or_else(|| old.and_then(|v| v.guild_id)) else {
+        return;
+    };
+
+    let bot_id = ctx.cache.current_user().id;
+    let voice_info = ctx.cache.guild(guild_id).map(|guild| {
+        let bot_channel = guild
+            .voice_states
+            .get(&bot_id)
+            .and_then(|vs| vs.channel_id);
+
+        let human_count = bot_channel
+            .map(|vc_id| {
+                guild
+                    .voice_states
+                    .values()
+                    .filter(|vs| vs.channel_id == Some(vc_id))
+                    .filter(|vs| {
+                        vs.user_id != bot_id
+                            && !vs
+                                .member
+                                .as_ref()
+                                .or_else(|| guild.members.get(&vs.user_id))
+                                .map(|m| m.user.bot)
+                                .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+
+        (bot_channel, human_count)
+    });
+
+    match voice_info {
+        Some((None, _)) => {
+            let had_player = data.lavalink.get_player_context(guild_id).is_some();
+            let had_idle_task = data.state.idle_tasks.lock().unwrap().contains_key(&guild_id);
+            if had_player || had_idle_task {
+                cancel_idle_disconnect(&data.state, guild_id);
+                let _ = data.lavalink.delete_player(guild_id).await;
+                if let Some(manager) = songbird::get(ctx).await {
+                    if manager.get(guild_id).is_some() {
+                        let _ = manager.remove(guild_id).await;
+                    }
+                }
+                reset_guild_playback_state(&data.state, guild_id);
+                let _ = finalize_player_message(&ctx.http, &data.state, guild_id).await;
+            }
+        }
+        Some((Some(_), 0)) => {
+            schedule_idle_disconnect(Arc::clone(&data.state), data.lavalink.clone(), guild_id);
+        }
+        Some((Some(_), _)) => {
+            if let Some(player) = data.lavalink.get_player_context(guild_id) {
+                if player
+                    .get_player()
+                    .await
+                    .map(|p| p.track.is_some())
+                    .unwrap_or(false)
+                {
+                    cancel_idle_disconnect(&data.state, guild_id);
+                }
+            }
+        }
+        None => {}
+    }
+}
+
 pub async fn handle_message_event(
     ctx: &SerenityContext,
     event: &FullEvent,
     data: &Data,
 ) -> Result<(), Error> {
+    if let FullEvent::VoiceStateUpdate { old, new } = event {
+        handle_voice_state_update(ctx, old.as_ref(), new, data).await;
+        return Ok(());
+    }
+
     if let FullEvent::InteractionCreate { interaction } = event {
         if let Interaction::Component(component) = interaction {
             handle_component_interaction(ctx, component, data).await?;

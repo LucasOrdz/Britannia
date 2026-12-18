@@ -15,6 +15,7 @@ Lavalink 4 y `yt-cipher` para reproducir YouTube/Spotify.
    DISCORD_TOKEN=tu_token
    LAVALINK_HOST=127.0.0.1:2333
    LAVALINK_PASSWORD=youshallnotpass
+   IDLE_TIMEOUT_SECS=180
    ```
 2. Copia `lavalink/application.yml.example` a `lavalink/application.yml` y completa
    tus credenciales (`refreshToken` de YouTube OAuth, `clientId`/`clientSecret` de
