@@ -1,7 +1,5 @@
-/target
-target/
+/target/
 .env
-Cargo.lock
-*.token
-*refresh*
-*.secret
+*.env
+lavalink/application.yml
+*.log

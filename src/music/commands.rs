@@ -264,7 +264,7 @@ async fn enqueue_track(
     let search = if query.starts_with("http://") || query.starts_with("https://") {
         query.to_string()
     } else {
-        SearchEngines::YouTube.to_query(query)?
+        format!("ytmsearch:{query}")
     };
 
     let loaded = lavalink.load_tracks(guild_id, &search).await?;
@@ -812,17 +812,31 @@ pub async fn play(
 ) -> Result<(), Error> {
     ctx.defer_ephemeral().await?;
 
-    let (guild_id, channel_id) = {
-        let guild = ctx
-            .guild()
-            .ok_or("Este comando solo funciona en servidores.")?;
-        let channel_id = guild
-            .voice_states
-            .get(&ctx.author().id)
-            .and_then(|vs| vs.channel_id)
-            .ok_or("Debes estar en un canal de voz.")?;
-        (guild.id, channel_id)
+    let guild_id = ctx
+        .guild_id()
+        .ok_or("Este comando solo funciona en servidores.")?;
+    let (guild_cached, channel_id) = match ctx.serenity_context().cache.guild(guild_id) {
+        Some(guild) => (
+            true,
+            guild
+                .voice_states
+                .get(&ctx.author().id)
+                .and_then(|vs| vs.channel_id),
+        ),
+        None => (false, None),
     };
+    eprintln!(
+        "[DEBUG /play] guild_id={} guild_cached={} user_id={} channel_id={:?}",
+        guild_id,
+        guild_cached,
+        ctx.author().id,
+        channel_id
+    );
+    let channel_id = channel_id.ok_or(if guild_cached {
+        "Debes estar en un canal de voz."
+    } else {
+        "El servidor no está en el caché de serenity."
+    })?;
 
     let requester = (
         ctx.author().id,
