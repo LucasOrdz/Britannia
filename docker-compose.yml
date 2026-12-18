@@ -1,14 +1,22 @@
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   bot:
     build: .
     container_name: britannia-bot
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - .env
     environment:
       LAVALINK_HOST: "lavalink:2333"
     depends_on:
-      - lavalink
+      lavalink:
+        condition: service_healthy
     networks:
       - britannia-net
 
@@ -16,6 +24,7 @@ services:
     image: ghcr.io/kikkia/yt-cipher:master
     container_name: britannia-yt-cipher
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "127.0.0.1:8001:8001"
     networks:
@@ -25,12 +34,19 @@ services:
     image: ghcr.io/lavalink-devs/lavalink:4.3.0
     container_name: britannia-lavalink
     restart: unless-stopped
+    logging: *default-logging
     depends_on:
       - yt-cipher
     ports:
       - "127.0.0.1:2333:2333"
     volumes:
       - ./lavalink/application.yml:/opt/Lavalink/application.yml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:2333/version >/dev/null || wget -qO- http://127.0.0.1:2333/version >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     networks:
       - britannia-net
 
