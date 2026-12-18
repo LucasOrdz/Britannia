@@ -4,5 +4,4 @@ services:
       # preferIPv4Stack evita que Java intente conectar a los servidores de voz
       # de Discord por IPv6 en VPS/contenedores sin ruta IPv6 (causa
       # "Failed to connect to voice server").
-      # Xmx más holgado: con 384m el GC genera pausas que se escuchan como micro cortes.
-      JAVA_TOOL_OPTIONS: "-Xms256m -Xmx768m -XX:+UseG1GC -Djava.net.preferIPv4Stack=true"
+      JAVA_TOOL_OPTIONS: "-Xms128m -Xmx384m -XX:+UseG1GC -XX:MaxGCPauseMillis=50 -Djava.net.preferIPv4Stack=true"

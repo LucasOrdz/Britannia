@@ -10,8 +10,6 @@ lavalink:
       snapshot: false
   server:
     password: "youshallnotpass"
-    # Buffer más grande para absorber jitter de red / pausas del VPS (default 400).
-    bufferDurationMs: 1000
     sources:
       youtube: false
       bandcamp: true
