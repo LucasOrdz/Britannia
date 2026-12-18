@@ -113,6 +113,7 @@ async fn main() {
                     ready: Some(music::commands::on_ready),
                     track_start: Some(music::commands::on_track_start),
                     track_end: Some(music::commands::on_track_end),
+                    track_exception: Some(music::commands::on_track_exception),
                     ..Default::default()
                 };
 

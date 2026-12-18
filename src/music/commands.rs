@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lavalink_rs::model::events::{Ready, TrackEnd, TrackEndReason, TrackStart};
+use lavalink_rs::model::events::{Ready, TrackEnd, TrackEndReason, TrackException, TrackStart};
 use lavalink_rs::model::track::TrackData;
 use lavalink_rs::model::BoxFuture;
 use lavalink_rs::prelude::*;
@@ -16,6 +16,15 @@ use crate::{AppState, Context, Data, Error, Requester};
 
 const EMBED_COLOR: u32 = 0x2B2D31;
 const EPHEMERAL_LIFETIME: Duration = Duration::from_secs(10);
+const MAX_HISTORY_PER_GUILD: usize = 50;
+
+fn is_music_channel_info(id: ChannelId, name: &str) -> bool {
+    let lower = name.to_lowercase();
+    id.get() == 886485162978869268
+        || lower.contains("musica")
+        || lower.contains("música")
+        || lower.contains("music")
+}
 
 fn format_time(ms: u64) -> String {
     let total_seconds = ms / 1000;
@@ -421,13 +430,13 @@ pub fn on_track_start(
                 .cloned();
 
             if let Some(requester) = previous_requester {
-                state
-                    .history
-                    .lock()
-                    .unwrap()
-                    .entry(guild_id)
-                    .or_default()
-                    .push((previous, requester));
+                let mut histories = state.history.lock().unwrap();
+                let history = histories.entry(guild_id).or_default();
+                history.push((previous, requester));
+                if history.len() > MAX_HISTORY_PER_GUILD {
+                    let excess = history.len() - MAX_HISTORY_PER_GUILD;
+                    history.drain(..excess);
+                }
             }
         }
 
@@ -488,6 +497,23 @@ pub fn on_track_start(
             true,
         )
         .await;
+    })
+}
+
+pub fn on_track_exception(
+    _client: LavalinkClient,
+    _session_id: String,
+    event: &TrackException,
+) -> BoxFuture<'_, ()> {
+    let guild_id = event.guild_id.0;
+    let title = event.track.info.title.clone();
+    let message = event.exception.message.clone();
+    let cause = event.exception.cause.clone();
+
+    Box::pin(async move {
+        eprintln!(
+            "[TrackException] guild={guild_id} track={title} | message={message} | cause={cause}"
+        );
     })
 }
 
@@ -910,19 +936,22 @@ pub async fn handle_message_event(
         return Ok(());
     };
 
-    let is_music_channel = new_message
-        .channel(&ctx.http)
-        .await
-        .ok()
-        .and_then(|ch| ch.guild())
-        .map(|gc| {
-            let name = gc.name.to_lowercase();
-            gc.id.get() == 886485162978869268
-                || name.contains("musica")
-                || name.contains("música")
-                || name.contains("music")
-        })
-        .unwrap_or(false);
+    let cached_is_music = ctx.cache.guild(guild_id).and_then(|g| {
+        g.channels
+            .get(&new_message.channel_id)
+            .map(|ch| is_music_channel_info(ch.id, &ch.name))
+    });
+
+    let is_music_channel = match cached_is_music {
+        Some(flag) => flag,
+        None => new_message
+            .channel(&ctx.http)
+            .await
+            .ok()
+            .and_then(|ch| ch.guild())
+            .map(|gc| is_music_channel_info(gc.id, &gc.name))
+            .unwrap_or(false),
+    };
 
     if !is_music_channel {
         return Ok(());
@@ -1004,13 +1033,6 @@ pub async fn play(
         ),
         None => (false, None),
     };
-    eprintln!(
-        "[DEBUG /play] guild_id={} guild_cached={} user_id={} channel_id={:?}",
-        guild_id,
-        guild_cached,
-        ctx.author().id,
-        channel_id
-    );
     let channel_id = channel_id.ok_or(if guild_cached {
         "Debes estar en un canal de voz."
     } else {

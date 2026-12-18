@@ -7,9 +7,16 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
+
+# Compila primero solo las dependencias para cachear la capa en rebuilds.
+RUN mkdir -p src \
+    && echo "fn main() {}" > src/main.rs \
+    && cargo build --release --locked \
+    && rm -rf src target/release/deps/britannia* target/release/britannia*
+
 COPY src ./src
 
-RUN cargo build --release
+RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 
