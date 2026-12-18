@@ -365,12 +365,14 @@ async fn enqueue_track(
     let is_playing = player.get_player().await?.track.is_some();
 
     // One requester entry per track so on_track_start pops them in order.
-    let mut requesters = state.requesters.lock().unwrap();
-    let queue = requesters.entry(guild_id).or_default();
-    for _ in &tracks {
-        queue.push_back(requester.clone());
+    // Scoped so the MutexGuard is dropped before any `.await` (keeps the future `Send`).
+    {
+        let mut requesters = state.requesters.lock().unwrap();
+        let queue = requesters.entry(guild_id).or_default();
+        for _ in &tracks {
+            queue.push_back(requester.clone());
+        }
     }
-    drop(requesters);
 
     if is_playing {
         for track in &tracks {
