@@ -9,5 +9,6 @@ pub fn commands() -> Vec<poise::Command<Data, Error>> {
         commands::pause(),
         commands::resume(),
         commands::skip(),
+        commands::invite(),
     ]
 }

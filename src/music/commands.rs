@@ -15,6 +15,10 @@ use serenity::all::{
 use crate::{AppState, Context, Data, Error, Requester};
 
 const EMBED_COLOR: u32 = 0x2B2D31;
+const INVITE_EMBED_COLOR: u32 = 0xE84A0A;
+const INVITE_URL: &str = "https://discord.com/oauth2/authorize?client_id=1583165675474780162";
+const INVITE_COVER_IMAGE: &str = "https://cdn.discordapp.com/app-icons/1583165675474780162/b313277b71eab89b5c1a174d3b2427b8.png?size=1024&keep_aspect_ratio=true";
+const INVITE_ICON_IMAGE: &str = "https://cdn.discordapp.com/app-icons/1583165675474780162/f7f9d7b066ab37e4fefbfec7eeb1b7a4.png?size=256";
 const EPHEMERAL_LIFETIME: Duration = Duration::from_secs(10);
 const MAX_HISTORY_PER_GUILD: usize = 50;
 
@@ -1180,5 +1184,31 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), Error> {
 
     player.skip()?;
     send_ephemeral_autodelete(ctx, "⏭️ Canción saltada.").await?;
+    Ok(())
+}
+
+/// Envía una tarjeta con el enlace para invitar a Britannia Music a otro servidor.
+#[poise::command(slash_command)]
+pub async fn invite(ctx: Context<'_>) -> Result<(), Error> {
+    let embed = CreateEmbed::new()
+        .color(INVITE_EMBED_COLOR)
+        .title("Britannia Music")
+        .description("Agrega **Britannia Music** a tu servidor de Discord y reproduce música desde YouTube o Spotify con controles interactivos.")
+        .thumbnail(INVITE_ICON_IMAGE)
+        .image(INVITE_COVER_IMAGE)
+        .footer(CreateEmbedFooter::new("Britannia Team · Bot de música para Discord"));
+
+    let components = vec![CreateActionRow::Buttons(vec![CreateButton::new_link(
+        INVITE_URL,
+    )
+    .label("Invitar a Britannia")])];
+
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .components(components),
+    )
+    .await?;
+
     Ok(())
 }
