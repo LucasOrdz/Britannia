@@ -12,11 +12,11 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src \
     && echo "fn main() {}" > src/main.rs \
     && cargo build --release --locked \
-    && rm -rf src target/release/deps/britannia* target/release/britannia*
+    && rm -rf src target/release/deps/britannia* target/release/britannia* target/release/.fingerprint/britannia*
 
 COPY src ./src
 
-RUN cargo build --release --locked
+RUN touch src/main.rs && cargo build --release --locked
 
 FROM debian:bookworm-slim
 
