@@ -343,36 +343,63 @@ async fn enqueue_track(
 
     let loaded = lavalink.load_tracks(guild_id, &search).await?;
 
-    let track = match loaded.data {
-        Some(TrackLoadData::Track(t)) => t,
-        Some(TrackLoadData::Search(mut list)) if !list.is_empty() => list.remove(0),
-        Some(TrackLoadData::Playlist(mut pl)) if !pl.tracks.is_empty() => pl.tracks.remove(0),
+    let (tracks, playlist_name): (Vec<TrackData>, Option<String>) = match loaded.data {
+        Some(TrackLoadData::Track(t)) => (vec![t], None),
+        Some(TrackLoadData::Search(mut list)) if !list.is_empty() => (vec![list.remove(0)], None),
+        Some(TrackLoadData::Playlist(pl)) if !pl.tracks.is_empty() => {
+            (pl.tracks, Some(pl.info.name))
+        }
         _ => return Err(format!("No se encontró audio para: `{query}`").into()),
     };
 
-    let title = format!("{} - {}", track.info.author, track.info.title);
+    let track_title = |track: &TrackData| format!("{} - {}", track.info.author, track.info.title);
     let is_playing = player.get_player().await?.track.is_some();
 
-    state
-        .requesters
-        .lock()
-        .unwrap()
-        .entry(guild_id)
-        .or_default()
-        .push_back(requester.clone());
+    // One requester entry per track so on_track_start pops them in order.
+    let mut requesters = state.requesters.lock().unwrap();
+    let queue = requesters.entry(guild_id).or_default();
+    for _ in &tracks {
+        queue.push_back(requester.clone());
+    }
+    drop(requesters);
 
     if is_playing {
-        player.queue(track)?;
-        Ok(format!("🎵 Añadido a la cola: **{title}**"))
-    } else {
-        state
-            .current_requester
-            .lock()
-            .unwrap()
-            .insert(guild_id, requester);
-        player.play(&track).await?;
-        Ok(format!("🎵 Reproduciendo: **{title}**"))
+        for track in &tracks {
+            player.queue(track.clone())?;
+        }
+
+        return Ok(match playlist_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            Some(name) => format!(
+                "🎵 Añadidas **{}** canciones de **{name}** a la cola",
+                tracks.len()
+            ),
+            None if tracks.len() == 1 => {
+                format!("🎵 Añadido a la cola: **{}**", track_title(&tracks[0]))
+            }
+            None => format!("🎵 Añadidas **{}** canciones a la cola", tracks.len()),
+        });
     }
+
+    let first = &tracks[0];
+    state
+        .current_requester
+        .lock()
+        .unwrap()
+        .insert(guild_id, requester);
+    player.play(first).await?;
+    for track in &tracks[1..] {
+        player.queue(track.clone())?;
+    }
+
+    Ok(match playlist_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) if tracks.len() > 1 => format!(
+            "🎵 Reproduciendo **{}** · **{}** canciones de **{name}** en cola",
+            track_title(first),
+            tracks.len() - 1
+        ),
+        Some(name) => format!("🎵 Reproduciendo: **{}** · playlist **{name}**", track_title(first)),
+        None => format!("🎵 Reproduciendo: **{}**", track_title(first)),
+    })
 }
 
 pub fn on_ready(

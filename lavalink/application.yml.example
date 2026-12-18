@@ -22,9 +22,10 @@ lavalink:
 plugins:
   lavasrc:
     providers:
+      - "ytmsearch:%QUERY%"
       - "dzsearch:%QUERY%"
     sources:
-      spotify: false
+      spotify: true
     spotify:
       clientId: "TU_SPOTIFY_CLIENT_ID"
       clientSecret: "TU_SPOTIFY_CLIENT_SECRET"

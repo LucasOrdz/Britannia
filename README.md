@@ -56,5 +56,7 @@ Si corres Lavalink fuera de Docker, en `lavalink/application.yml` cambia
 ## Uso
 
 - Escribe el nombre de una canción en el canal de música.
+- Pega un enlace de YouTube, Spotify (canción, álbum o playlist), etc. Las playlists
+  se añaden completas a la cola.
 - Comandos slash: `/play`, `/pause`, `/resume`, `/skip`, `/stop`.
 - Botones en el panel del reproductor para controlar la cola.
