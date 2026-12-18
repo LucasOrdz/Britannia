@@ -1,10 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lavalink_rs::model::events::{TrackEnd, TrackEndReason, TrackStart};
+use lavalink_rs::model::events::{Ready, TrackEnd, TrackEndReason, TrackStart};
 use lavalink_rs::model::track::TrackData;
 use lavalink_rs::model::BoxFuture;
-use lavalink_rs::model::search::SearchEngines;
 use lavalink_rs::prelude::*;
 use serenity::all::{
     ButtonStyle, ChannelId, ComponentInteraction, Context as SerenityContext, CreateActionRow,
@@ -95,6 +94,10 @@ async fn edit_or_send_embed(
     components: Vec<CreateActionRow>,
     move_to_bottom: bool,
 ) -> Result<(), Error> {
+    // Serialize player-panel updates: on_track_start and the play command can
+    // race and both send a new message, leaving duplicate panels in the chat.
+    let _guard = state.player_message_lock.lock().await;
+
     if !move_to_bottom {
         let existing = state
             .player_messages
@@ -299,6 +302,23 @@ async fn enqueue_track(
         player.play(&track).await?;
         Ok(format!("🎵 Reproduciendo: **{title}**"))
     }
+}
+
+pub fn on_ready(
+    client: LavalinkClient,
+    _session_id: String,
+    event: &Ready,
+) -> BoxFuture<'_, ()> {
+    let resumed = event.resumed;
+
+    Box::pin(async move {
+        // After a Lavalink restart the node gives us a brand new session, so
+        // any player context cached in lavalink-rs is stale and its Lavalink
+        // player has no voice connection. Drop them so the next play rejoins.
+        if !resumed {
+            let _ = client.delete_all_player_contexts().await;
+        }
+    })
 }
 
 pub fn on_track_start(

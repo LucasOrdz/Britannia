@@ -1,4 +1,17 @@
 services:
+  bot:
+    build: .
+    container_name: britannia-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      LAVALINK_HOST: "lavalink:2333"
+    depends_on:
+      - lavalink
+    networks:
+      - britannia-net
+
   yt-cipher:
     image: ghcr.io/kikkia/yt-cipher:master
     container_name: britannia-yt-cipher

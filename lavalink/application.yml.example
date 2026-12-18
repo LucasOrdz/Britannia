@@ -1,0 +1,59 @@
+server:
+  port: 2333
+  address: 0.0.0.0
+
+lavalink:
+  plugins:
+    - dependency: "dev.lavalink.youtube:youtube-plugin:1.18.2"
+      snapshot: false
+    - dependency: "com.github.topi314.lavasrc:lavasrc-plugin:4.8.3"
+      snapshot: false
+  server:
+    password: "youshallnotpass"
+    sources:
+      youtube: false
+      bandcamp: true
+      soundcloud: true
+      twitch: true
+      vimeo: true
+      http: true
+      local: false
+
+plugins:
+  lavasrc:
+    providers:
+      - "dzsearch:%QUERY%"
+    sources:
+      spotify: false
+    spotify:
+      clientId: "TU_SPOTIFY_CLIENT_ID"
+      clientSecret: "TU_SPOTIFY_CLIENT_SECRET"
+      countryCode: "AR"
+      playlistLoadLimit: 6
+      albumLoadLimit: 6
+  youtube:
+    enabled: true
+    allowSearch: true
+    allowDirectVideoIds: true
+    allowDirectPlaylistIds: true
+    oauth:
+      enabled: true
+      refreshToken: "TU_YOUTUBE_REFRESH_TOKEN"
+    remoteCipher:
+      # Dentro de docker-compose (servicio yt-cipher)
+      url: "http://yt-cipher:8001"
+      # Si corres Lavalink fuera de Docker usa la instancia pública:
+      # url: "https://cipher.kikkia.dev/"
+      userAgent: "britannia"
+    clients:
+      - MUSIC
+      - TV
+      - MWEB
+      - IOS
+      - ANDROID_VR
+      - WEB
+
+logging:
+  level:
+    root: INFO
+    lavalink: INFO

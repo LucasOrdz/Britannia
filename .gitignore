@@ -1,5 +1,10 @@
 /target/
 .env
 *.env
+!.env.example
 lavalink/application.yml
+lavalink/plugins/
+lavalink/Lavalink.jar
+lavalink/logs/
 *.log
+/Britannia/

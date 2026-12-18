@@ -22,6 +22,7 @@ pub struct AppState {
     pub current_tracks: Mutex<HashMap<GuildId, TrackData>>,
     pub history: Mutex<HashMap<GuildId, Vec<(TrackData, Requester)>>>,
     pub http: OnceLock<Arc<Http>>,
+    pub player_message_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -33,6 +34,7 @@ impl AppState {
             current_tracks: Mutex::new(HashMap::new()),
             history: Mutex::new(HashMap::new()),
             http: OnceLock::new(),
+            player_message_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -55,6 +57,8 @@ async fn on_error(error: poise::FrameworkError<'_, Data, Error>) {
 
 #[tokio::main]
 async fn main() {
+    let _ = dotenvy::dotenv();
+
     let token = std::env::var("DISCORD_TOKEN")
         .expect("Falta la variable de entorno DISCORD_TOKEN");
 
@@ -86,6 +90,7 @@ async fn main() {
                 let _ = state.http.set(ctx.http.clone());
 
                 let events = Events {
+                    ready: Some(music::commands::on_ready),
                     track_start: Some(music::commands::on_track_start),
                     track_end: Some(music::commands::on_track_end),
                     ..Default::default()

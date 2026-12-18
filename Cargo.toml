@@ -8,5 +8,10 @@ serenity = { version = "0.12", default-features = false, features = ["client", "
 poise = "0.6"
 songbird = "0.5"
 lavalink-rs = { version = "0.15", features = ["serenity", "songbird"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+dotenvy = "0.15"
+
+[profile.dev.package.audiopus_sys]
+opt-level = 3
+debug = false
