@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lavalink_rs::model::events::{Ready, TrackEnd, TrackEndReason, TrackStart};
+use lavalink_rs::model::events::{Ready, TrackEnd, TrackEndReason, TrackException, TrackStart};
 use lavalink_rs::model::track::TrackData;
 use lavalink_rs::model::BoxFuture;
 use lavalink_rs::prelude::*;
@@ -416,6 +416,54 @@ pub fn on_track_start(
             true,
         )
         .await;
+    })
+}
+
+pub fn on_track_exception(
+    client: LavalinkClient,
+    _session_id: String,
+    event: &TrackException,
+) -> BoxFuture<'_, ()> {
+    let event = event.clone();
+
+    Box::pin(async move {
+        eprintln!(
+            "[TrackException] guild={} track={} - {} | cause: {}",
+            event.guild_id.0, event.track.info.title, event.exception.message, event.exception.cause
+        );
+
+        let Ok(state) = client.data::<AppState>() else {
+            return;
+        };
+        let guild_id = GuildId::new(event.guild_id.0);
+        let channel_id = state
+            .player_messages
+            .lock()
+            .unwrap()
+            .get(&guild_id)
+            .map(|(channel_id, _)| *channel_id);
+        let Some(channel_id) = channel_id else {
+            return;
+        };
+        let Some(http) = state.http.get() else {
+            return;
+        };
+
+        let reason = if event.exception.cause.is_empty() {
+            event.exception.message.clone()
+        } else {
+            event.exception.cause.clone()
+        };
+        let text: String = reason.chars().take(300).collect();
+        let _ = channel_id
+            .send_message(
+                http,
+                CreateMessage::new().content(format!(
+                    "❌ Error al reproducir **{}**: {text}",
+                    event.track.info.title
+                )),
+            )
+            .await;
     })
 }
 
