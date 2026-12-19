@@ -16,7 +16,6 @@ use crate::{AppState, Context, Data, Error, Requester};
 
 const EMBED_COLOR: u32 = 0x2B2D31;
 const INVITE_EMBED_COLOR: u32 = 0xE84A0A;
-const INVITE_URL: &str = "https://discord.com/oauth2/authorize?client_id=1583165675474780162";
 const INVITE_COVER_IMAGE: &str = "https://cdn.discordapp.com/app-icons/1583165675474780162/b313277b71eab89b5c1a174d3b2427b8.png?size=1024&keep_aspect_ratio=true";
 const INVITE_ICON_IMAGE: &str = "https://cdn.discordapp.com/app-icons/1583165675474780162/f7f9d7b066ab37e4fefbfec7eeb1b7a4.png?size=256";
 const EPHEMERAL_LIFETIME: Duration = Duration::from_secs(10);
@@ -1187,21 +1186,68 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Envía una tarjeta con el enlace para invitar a Britannia Music a otro servidor.
-#[poise::command(slash_command)]
+/// Envía una tarjeta para unirse al canal de voz donde Britannia está reproduciendo música.
+#[poise::command(slash_command, guild_only)]
 pub async fn invite(ctx: Context<'_>) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().ok_or("Este comando solo funciona en servidores.")?;
+    let bot_id = ctx.serenity_context().cache.current_user().id;
+
+    let voice_info = {
+        let Some(guild) = ctx.serenity_context().cache.guild(guild_id) else {
+            return Err("No pude leer la información del servidor.".into());
+        };
+        let voice_channel_id = guild
+            .voice_states
+            .get(&bot_id)
+            .and_then(|state| state.channel_id);
+
+        voice_channel_id.map(|channel_id| {
+            let listeners = guild
+                .voice_states
+                .values()
+                .filter(|state| state.channel_id == Some(channel_id) && state.user_id != bot_id)
+                .count();
+            (channel_id, listeners)
+        })
+    };
+
+    let Some((voice_channel_id, listeners)) = voice_info else {
+        return Err("Britannia no está en ningún canal de voz ahora mismo.".into());
+    };
+
+    let current_track = ctx
+        .data()
+        .state
+        .current_tracks
+        .lock()
+        .ok()
+        .and_then(|tracks| tracks.get(&guild_id).cloned());
+
+    let listeners_text = if listeners == 1 {
+        "1 persona escuchando".to_string()
+    } else {
+        format!("{listeners} personas escuchando")
+    };
+
+    let mut lines = vec![format!("🔊 **Canal:** <#{voice_channel_id}>"), format!("👥 {listeners_text}")];
+    if let Some(track) = current_track {
+        lines.push(format!("🎵 **Sonando:** {} — {}", track.info.title, track.info.author));
+    }
+
+    let join_url = format!("https://discord.com/channels/{guild_id}/{voice_channel_id}");
+
     let embed = CreateEmbed::new()
         .color(INVITE_EMBED_COLOR)
         .title("Britannia Music")
-        .description("Agrega **Britannia Music** a tu servidor de Discord y reproduce música desde YouTube o Spotify con controles interactivos.")
+        .description(lines.join("\n"))
         .thumbnail(INVITE_ICON_IMAGE)
         .image(INVITE_COVER_IMAGE)
-        .footer(CreateEmbedFooter::new("Britannia Team · Bot de música para Discord"));
+        .footer(CreateEmbedFooter::new("Únete al canal de voz para escuchar juntos"));
 
     let components = vec![CreateActionRow::Buttons(vec![CreateButton::new_link(
-        INVITE_URL,
+        join_url,
     )
-    .label("Invitar a Britannia")])];
+    .label("🎧 Unirse al canal")])];
 
     ctx.send(
         poise::CreateReply::default()
