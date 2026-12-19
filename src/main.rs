@@ -1,6 +1,6 @@
 mod music;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -24,6 +24,15 @@ fn parse_idle_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+fn parse_allowed_guild_ids() -> HashSet<GuildId> {
+    std::env::var("ALLOWED_GUILD_IDS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|raw| raw.trim().parse::<u64>().ok())
+        .map(GuildId::new)
+        .collect()
+}
+
 pub type Requester = (UserId, String);
 
 pub struct AppState {
@@ -36,6 +45,7 @@ pub struct AppState {
     pub songbird: OnceLock<Arc<Songbird>>,
     pub idle_tasks: Mutex<HashMap<GuildId, tokio::task::JoinHandle<()>>>,
     pub idle_timeout: Duration,
+    pub allowed_guild_ids: HashSet<GuildId>,
     pub player_message_lock: tokio::sync::Mutex<()>,
 }
 
@@ -51,8 +61,13 @@ impl AppState {
             songbird: OnceLock::new(),
             idle_tasks: Mutex::new(HashMap::new()),
             idle_timeout: parse_idle_timeout(),
+            allowed_guild_ids: parse_allowed_guild_ids(),
             player_message_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    pub fn is_guild_allowed(&self, guild_id: GuildId) -> bool {
+        self.allowed_guild_ids.is_empty() || self.allowed_guild_ids.contains(&guild_id)
     }
 }
 
@@ -89,6 +104,15 @@ async fn main() {
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
             commands,
+            command_check: Some(|ctx| {
+                Box::pin(async move {
+                    if let Some(guild_id) = ctx.guild_id() {
+                        Ok(ctx.data().state.is_guild_allowed(guild_id))
+                    } else {
+                        Ok(true)
+                    }
+                })
+            }),
             on_error: |error| Box::pin(on_error(error)),
             event_handler: |ctx, event, _framework, data| {
                 Box::pin(music::commands::handle_message_event(ctx, event, data))

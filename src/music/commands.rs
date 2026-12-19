@@ -944,6 +944,17 @@ pub async fn handle_message_event(
     event: &FullEvent,
     data: &Data,
 ) -> Result<(), Error> {
+    if let FullEvent::GuildCreate { guild, .. } = event {
+        if !data.state.is_guild_allowed(guild.id) {
+            eprintln!(
+                "Servidor no autorizado ({} / {}). Saliendo automáticamente.",
+                guild.name, guild.id
+            );
+            let _ = guild.id.leave(&ctx.http).await;
+        }
+        return Ok(());
+    }
+
     if let FullEvent::VoiceStateUpdate { old, new } = event {
         handle_voice_state_update(ctx, old.as_ref(), new, data).await;
         return Ok(());
@@ -951,6 +962,11 @@ pub async fn handle_message_event(
 
     if let FullEvent::InteractionCreate { interaction } = event {
         if let Interaction::Component(component) = interaction {
+            if let Some(guild_id) = component.guild_id {
+                if !data.state.is_guild_allowed(guild_id) {
+                    return Ok(());
+                }
+            }
             handle_component_interaction(ctx, component, data).await?;
         }
         return Ok(());
@@ -967,6 +983,10 @@ pub async fn handle_message_event(
     let Some(guild_id) = new_message.guild_id else {
         return Ok(());
     };
+
+    if !data.state.is_guild_allowed(guild_id) {
+        return Ok(());
+    }
 
     let cached_is_music = ctx.cache.guild(guild_id).and_then(|g| {
         g.channels
